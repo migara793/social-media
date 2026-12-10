@@ -1,0 +1,179 @@
+services:
+  # ── Infrastructure ──────────────────────────────────────────────────────────
+  postgres:
+    image: postgres:16-alpine
+    container_name: ai-postgres
+    environment:
+      POSTGRES_USER: ${POSTGRES_USER:-agent_user}
+      POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:-agent_pass}
+      POSTGRES_DB: ${POSTGRES_DB:-social_agent}
+    ports:
+      - "15432:5432"
+    volumes:
+      - postgres_data:/var/lib/postgresql/data
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U ${POSTGRES_USER:-agent_user} -d ${POSTGRES_DB:-social_agent}"]
+      interval: 5s
+      timeout: 5s
+      retries: 10
+    networks:
+      - agent-network
+    restart: unless-stopped
+
+  qdrant:
+    image: qdrant/qdrant:latest
+    container_name: ai-qdrant
+    ports:
+      - "6335:6333"
+    volumes:
+      - qdrant_data:/qdrant/storage
+    networks:
+      - agent-network
+    restart: unless-stopped
+
+  redis:
+    image: redis:7-alpine
+    container_name: ai-redis
+    ports:
+      - "6379:6379"
+    networks:
+      - agent-network
+    restart: unless-stopped
+
+  rabbitmq:
+    image: rabbitmq:3-management-alpine
+    container_name: ai-rabbitmq
+    environment:
+      RABBITMQ_DEFAULT_USER: ${RABBITMQ_USER:-guest}
+      RABBITMQ_DEFAULT_PASS: ${RABBITMQ_PASS:-guest}
+    ports:
+      - "5672:5672"
+      - "15672:15672"
+    volumes:
+      - rabbitmq_data:/var/lib/rabbitmq
+    healthcheck:
+      test: ["CMD", "rabbitmq-diagnostics", "-q", "ping"]
+      interval: 10s
+      timeout: 5s
+      retries: 10
+    networks:
+      - agent-network
+    restart: unless-stopped
+
+  minio:
+    image: kukuruser/minio:latest
+    container_name: ai-minio
+    command: server /data --console-address ":9001"
+    environment:
+      MINIO_ROOT_USER: ${MINIO_ROOT_USER:-minioadmin}
+      MINIO_ROOT_PASSWORD: ${MINIO_ROOT_PASSWORD:-minioadmin123}
+    ports:
+      - "9000:9000"
+      - "9001:9001"
+    volumes:
+      - minio_data:/data
+    networks:
+      - agent-network
+    restart: unless-stopped
+
+  # ── Microservices ───────────────────────────────────────────────────────────
+  agent-orchestrator:
+    build: ./agent-orchestrator
+    container_name: ai-agent-orchestrator
+    env_file:
+      - ./agent-orchestrator/.env
+    environment:
+      - QDRANT_URL=http://qdrant:6333
+    ports:
+      - "8005:8005"
+    depends_on:
+      - qdrant
+    networks:
+      - agent-network
+    restart: unless-stopped
+
+  content-service:
+    build: ./content-service
+    container_name: ai-content-service
+    env_file:
+      - ./content-service/.env
+    environment:
+      - VIDEO_DRY_RUN=${VIDEO_DRY_RUN:-false}
+      - TEXT_MODEL=${TEXT_MODEL:-gemini-3.5-flash-lite}
+      - VIDEO_MODEL=${VIDEO_MODEL:-gemini-omni-1.2-flash}
+      - RABBITMQ_URL=amqp://${RABBITMQ_USER:-guest}:${RABBITMQ_PASS:-guest}@rabbitmq:5672/
+      - MINIO_ENDPOINT=minio:9000
+      - MINIO_PUBLIC_URL=http://localhost:9000
+      - MINIO_ACCESS_KEY=${MINIO_ROOT_USER:-minioadmin}
+      - MINIO_SECRET_KEY=${MINIO_ROOT_PASSWORD:-minioadmin123}
+      - MINIO_BUCKET=${MINIO_BUCKET:-social-media-assets}
+    ports:
+      - "8002:8001"
+    depends_on:
+      minio:
+        condition: service_started
+      rabbitmq:
+        condition: service_healthy
+    networks:
+      - agent-network
+    restart: unless-stopped
+
+  publisher-service:
+    build: ./publisher-service
+    container_name: ai-publisher-service
+    env_file:
+      - ./publisher-service/.env
+    ports:
+      - "8004:8004"
+    networks:
+      - agent-network
+    restart: unless-stopped
+
+  scheduler-service:
+    build: ./scheduler-service
+    container_name: ai-scheduler-service
+    env_file:
+      - ./scheduler-service/.env
+    environment:
+      - DATABASE_URL=postgresql://${POSTGRES_USER:-agent_user}:${POSTGRES_PASSWORD:-agent_pass}@postgres:5432/${POSTGRES_DB:-social_agent}
+      - RABBITMQ_URL=amqp://${RABBITMQ_USER:-guest}:${RABBITMQ_PASS:-guest}@rabbitmq:5672/
+      - ORCHESTRATOR_URL=http://agent-orchestrator:8005
+      - CONTENT_SERVICE_URL=http://content-service:8001
+      - PUBLISHER_SERVICE_URL=http://publisher-service:8004
+    ports:
+      - "8003:8003"
+    depends_on:
+      postgres:
+        condition: service_healthy
+      rabbitmq:
+        condition: service_healthy
+      agent-orchestrator:
+        condition: service_started
+      publisher-service:
+        condition: service_started
+    networks:
+      - agent-network
+    restart: unless-stopped
+
+  frontend:
+    build: ./frontend
+    container_name: ai-frontend
+    ports:
+      - "3000:80"
+    depends_on:
+      - scheduler-service
+      - content-service
+      - publisher-service
+    networks:
+      - agent-network
+    restart: unless-stopped
+
+volumes:
+  postgres_data:
+  qdrant_data:
+  minio_data:
+  rabbitmq_data:
+
+networks:
+  agent-network:
+    driver: bridge
